@@ -653,54 +653,57 @@ class AnimationGraphEventWatcher : public RE::BSTEventSink<RE::BSAnimationGraphE
         auto &state = g_reloadState;
         auto *player = RE::PlayerCharacter::GetSingleton();
 
-        if (!player || !state.weapInstance)
-        {
-            return;
-        }
-
         const char *tag = a_event.tag.c_str();
         if (!tag || !*tag)
         {
             return;
         }
 
-        if (state.phase == ReloadPhase::kIdle)
+        if (!player || !state.weapInstance)
         {
-            if (_stricmp("reloadStateEnter", tag) == 0)
+            return;
+        }
+
+        if (_stricmp("reloadStateEnter", tag) == 0)
+        {
+            if (state.IsReloading())
             {
-                if (!IsInReloadState(player))
-                {
-                    return;
-                }
+                SetWeapAmmoCapacity(state.ammoCapacity);
+                state.Reset();
+            }
 
-                state.phase = ReloadPhase::kStarted;
-
-                FillEquipDataFromEquippedItem();
-
-                std::uint32_t currentAmmo = GetCurrentClipAmmo();
-                state.startingAmmoCount = currentAmmo;
-                state.currentAmmoCount = currentAmmo;
-
-                state.inventoryAmmoCount = 0;
-                if (state.weapInstance && state.weapInstance->ammo)
-                {
-                    std::uint32_t count = 0;
-                    if (player->GetItemCount(count, state.weapInstance->ammo, false))
-                    {
-                        state.inventoryAmmoCount = count > currentAmmo ? count - currentAmmo : 0;
-                    }
-                }
-
-                state.countedRC = 0;
-                state.stopPressed = false;
-                state.currentLoopRCCount = 0;
-                state.RCPerLoop = 1;
-                state.mode = ReloadMode::kNone;
-
-                LOG_VERBOSE("Reload started (ammo: {}/{}, tactical: {})", currentAmmo, state.ammoCapacity,
-                            (currentAmmo > 0));
+            if (!IsInReloadState(player))
+            {
                 return;
             }
+
+            state.phase = ReloadPhase::kStarted;
+
+            FillEquipDataFromEquippedItem();
+
+            std::uint32_t currentAmmo = GetCurrentClipAmmo();
+            state.startingAmmoCount = currentAmmo;
+            state.currentAmmoCount = currentAmmo;
+
+            state.inventoryAmmoCount = 0;
+            if (state.weapInstance && state.weapInstance->ammo)
+            {
+                std::uint32_t count = 0;
+                if (player->GetItemCount(count, state.weapInstance->ammo, false))
+                {
+                    state.inventoryAmmoCount = count > currentAmmo ? count - currentAmmo : 0;
+                }
+            }
+
+            state.countedRC = 0;
+            state.stopPressed = false;
+            state.currentLoopRCCount = 0;
+            state.RCPerLoop = 1;
+            state.mode = ReloadMode::kNone;
+
+            LOG_VERBOSE("Reload started (ammo: {}/{}, tactical: {})", currentAmmo, state.ammoCapacity,
+                        (currentAmmo > 0));
+            return;
         }
 
         if (state.phase == ReloadPhase::kStarted && state.ShellsToAdd() > 0)
@@ -723,7 +726,7 @@ class AnimationGraphEventWatcher : public RE::BSTEventSink<RE::BSAnimationGraphE
                 state.currentLoopRCCount = 0;
                 state.nextCancelPointIndex = 0;
 
-                SetWeapAmmoCapacity(state.currentAmmoCount);
+                SetWeapAmmoCapacity(std::min<std::uint32_t>(state.currentAmmoCount + 1, state.ammoCapacity));
 
                 if (g_habcrMarkerAVIF)
                 {
@@ -742,7 +745,7 @@ class AnimationGraphEventWatcher : public RE::BSTEventSink<RE::BSAnimationGraphE
             {
                 state.mode = ReloadMode::kBCR;
                 state.phase = ReloadPhase::kLooping;
-                SetWeapAmmoCapacity(state.currentAmmoCount);
+                SetWeapAmmoCapacity(std::min<std::uint32_t>(state.currentAmmoCount + 1, state.ammoCapacity));
 
                 if (g_habcrMarkerAVIF)
                 {
@@ -755,9 +758,18 @@ class AnimationGraphEventWatcher : public RE::BSTEventSink<RE::BSAnimationGraphE
             }
         }
 
+        if (_stricmp("reloadStateExit", tag) == 0)
+        {
+            if (state.IsReloading())
+            {
+                ReloadEndHandle();
+            }
+            return;
+        }
+
         if (_stricmp("reloadEnd", tag) == 0)
         {
-            if (IsInReloadState(player) && state.IsReloading())
+            if (state.IsReloading())
             {
                 ReloadEndHandle();
             }
@@ -789,9 +801,21 @@ class AnimationGraphEventWatcher : public RE::BSTEventSink<RE::BSAnimationGraphE
 
                 if ((!state.IsLoopFinished() || essentialIntroOverride) && !state.stopPressed)
                 {
+                    const std::uint32_t nextAmmo = state.startingAmmoCount + state.countedRC + 1;
+                    const bool engineAppliedFirst = GetCurrentClipAmmo() >= nextAmmo;
                     state.countedRC++;
-                    state.currentAmmoCount = state.startingAmmoCount + state.countedRC;
-                    SetWeapAmmoCapacity(state.currentAmmoCount);
+                    state.currentAmmoCount = nextAmmo;
+                    if (engineAppliedFirst)
+                    {
+                        const auto nextCapacity = state.IsLoopFinished()
+                                                      ? nextAmmo
+                                                      : std::min<std::uint32_t>(nextAmmo + 1, state.ammoCapacity);
+                        SetWeapAmmoCapacity(nextCapacity);
+                    }
+                    else
+                    {
+                        SetWeapAmmoCapacity(nextAmmo);
+                    }
 
                     float clipTime = state.activeClipGenerator ? state.activeClipGenerator->localTime : 0.0f;
                     bool inLoopRange = clipTime >= state.loopStartTime;
@@ -822,14 +846,31 @@ class AnimationGraphEventWatcher : public RE::BSTEventSink<RE::BSAnimationGraphE
                     return;
                 }
 
-                state.countedRC++;
-                state.currentAmmoCount = state.startingAmmoCount + state.countedRC;
-                SetWeapAmmoCapacity(state.currentAmmoCount);
-
-                if (state.IsLoopFinished())
                 {
-                    state.waitingReloadEnd = true;
-                    SetWeapAmmoCapacity(state.currentAmmoCount);
+                    const std::uint32_t nextAmmo = state.startingAmmoCount + state.countedRC + 1;
+                    const bool engineAppliedFirst = GetCurrentClipAmmo() >= nextAmmo;
+                    state.countedRC++;
+                    state.currentAmmoCount = nextAmmo;
+                    if (engineAppliedFirst)
+                    {
+                        if (state.IsLoopFinished())
+                        {
+                            state.waitingReloadEnd = true;
+                            SetWeapAmmoCapacity(nextAmmo);
+                        }
+                        else
+                        {
+                            SetWeapAmmoCapacity(std::min<std::uint32_t>(nextAmmo + 1, state.ammoCapacity));
+                        }
+                    }
+                    else
+                    {
+                        SetWeapAmmoCapacity(nextAmmo);
+                        if (state.IsLoopFinished())
+                        {
+                            state.waitingReloadEnd = true;
+                        }
+                    }
                 }
                 break;
 
