@@ -123,7 +123,7 @@ commonlibf4_unified_add_plugin_version(
 	${PROJECT_NAME}
 	NAME ${PROJECT_NAME}
 	VERSION ${PROJECT_VERSION}
-	COMPATIBLE_RUNTIMES OG AE
+	COMPATIBLE_RUNTIMES OG NG AE
 )
 
 target_precompile_headers(
